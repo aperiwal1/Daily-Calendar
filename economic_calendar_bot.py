@@ -4,7 +4,8 @@ Daily Economic Calendar + Earnings Bot
 Posts US & Canada economic events and earnings to Slack
 
 Economic Calendar: Claude API with web search
-Earnings: Nasdaq API, cross-checked with TradingView (deterministic, no AI)
+Earnings: Nasdaq API, cross-checked with TradingView (deterministic, no AI).
+          If Nasdaq is down, TradingView is used on its own.
 """
 
 import os
@@ -30,7 +31,8 @@ CACHE_FILE = Path("last_calendar.json")
 REQUEST_TIMEOUT = 30
 MAX_CONTENT_RETRIES = 2
 
-# Nasdaq API
+# Nasdaq API (when it is up it answers in a second or two, so give up quickly)
+NASDAQ_TIMEOUT = 15
 NASDAQ_EARNINGS_URL = "https://api.nasdaq.com/api/calendar/earnings"
 NASDAQ_HEADERS = {
     "accept": "application/json, text/plain, */*",
@@ -63,6 +65,7 @@ TV_COLUMNS = ["name", "exchange", "type", "typespecs", "market_cap_basic",
               "earnings_release_trading_date_fq"]
 TV_TIME_LABELS = {-1: "time-pre-market", 1: "time-after-hours"}  # 0 = not supplied
 REPORTED_LOOKBACK_DAYS = 45  # a report this recent means this quarter is already out
+TV_ONLY_NOTE = "_Nasdaq unavailable - TradingView dates only, please double-check_"
 
 # ============= LOGGING =============
 logging.basicConfig(
@@ -162,6 +165,12 @@ def retry_with_backoff(max_retries=3, base_delay=2, exceptions=(Exception,)):
     return decorator
 
 
+def flag_run(message: str) -> None:
+    """Show a warning on the GitHub Actions run page (the run itself still passes)."""
+    if os.getenv("GITHUB_ACTIONS") == "true":
+        print(f"::warning title=Calendar bot::{message}", flush=True)
+
+
 def get_next_trading_day() -> datetime:
     """Return the next trading day, skipping weekends."""
     today = datetime.now()
@@ -236,8 +245,12 @@ def _tv_scan(filters: list) -> dict:
     )
     response.raise_for_status()
 
+    data = response.json().get("data")
+    if not isinstance(data, list):  # an empty day is [], anything else is an error
+        raise ValueError("TradingView returned no data list")
+
     stocks = {}
-    for row in response.json().get("data") or []:
+    for row in data:
         d = dict(zip(TV_COLUMNS, row["d"]))
         if d["exchange"] not in TV_EXCHANGES or d["type"] not in ("stock", "dr"):
             continue
@@ -324,40 +337,66 @@ def merge_tradingview(rows: list, date_str: str, reporting: dict, last_reported:
     return merged
 
 
-@retry_with_backoff(max_retries=3, base_delay=2, exceptions=(requests.RequestException,))
-def fetch_earnings(date_str: str) -> str:
-    """Fetch earnings from Nasdaq API, cross-check with TradingView, and format for Slack."""
+@retry_with_backoff(max_retries=2, base_delay=2, exceptions=(requests.RequestException,))
+def fetch_nasdaq_rows(date_str: str) -> list:
+    """Nasdaq's earnings rows for the date ([] if none are listed)."""
     logger.info(f"Fetching earnings from Nasdaq API for {date_str}")
-
     response = requests.get(
         NASDAQ_EARNINGS_URL,
         params={"date": date_str},
         headers=NASDAQ_HEADERS,
-        timeout=REQUEST_TIMEOUT,
+        timeout=NASDAQ_TIMEOUT,
     )
     response.raise_for_status()
-    data = response.json()
-
-    rows = data.get("data", {}).get("rows", [])
+    rows = response.json()["data"]["rows"] or []
     logger.info(f"Nasdaq API returned {len(rows)} companies")
+    return rows
 
-    # Cross-check with TradingView (best effort - Nasdaq alone if TradingView fails)
+
+def fetch_earnings(date_str: str) -> str:
+    """Earnings from Nasdaq cross-checked with TradingView, formatted for Slack.
+
+    If one source fails the other is used alone; raises only if both fail.
+    """
+    nasdaq_ok = True
+    try:
+        rows = fetch_nasdaq_rows(date_str)
+    except Exception as e:
+        logger.warning(f"Nasdaq failed - using TradingView only: {e}")
+        nasdaq_ok, rows = False, []
+
     try:
         candidates = sorted({
-            (row.get("symbol") or "").strip().upper() for row in rows or []
+            (row.get("symbol") or "").strip().upper() for row in rows
             if parse_market_cap(row.get("marketCap", "")) >= MIN_MARKET_CAP
             or (row.get("symbol") or "").strip().upper() in WATCHLIST
         })
         reporting, last_reported = fetch_tradingview_earnings(date_str, candidates)
-        rows = merge_tradingview(rows or [], date_str, reporting, last_reported)
+        rows = merge_tradingview(rows, date_str, reporting, last_reported)
     except Exception as e:
+        if not nasdaq_ok:
+            raise RuntimeError(f"Nasdaq and TradingView both failed: {e}") from e
         logger.warning(f"TradingView earnings check failed - using Nasdaq only: {e}")
+        flag_run("TradingView failed - earnings came from Nasdaq only")
 
+    if nasdaq_ok:
+        return format_earnings(rows)
+    flag_run("Nasdaq failed - earnings came from TradingView only")
+    return format_earnings(rows, split_unknown_time=True) + f"\n{TV_ONLY_NOTE}"
+
+
+def format_earnings(rows: list, split_unknown_time: bool = False) -> str:
+    """Format earnings rows for Slack.
+
+    Companies with no time given go under After Market, or on their own line if
+    split_unknown_time (TradingView alone often has no time).
+    """
     if not rows:
         return "*Earnings:*\n• No major earnings scheduled"
 
     before_market = []
     after_market = []
+    unknown_time = []
 
     for row in rows:
         ticker = (row.get("symbol") or "").strip()
@@ -379,12 +418,15 @@ def fetch_earnings(date_str: str) -> str:
 
         if time_label == "time-pre-market":
             before_market.append((sort_key, entry))
+        elif split_unknown_time and time_label != "time-after-hours":
+            unknown_time.append((sort_key, entry))
         else:
             after_market.append((sort_key, entry))
 
     # Sort by market cap descending
     before_market.sort(key=lambda x: x[0], reverse=True)
     after_market.sort(key=lambda x: x[0], reverse=True)
+    unknown_time.sort(key=lambda x: x[0], reverse=True)
 
     # Take top N, but force-include watchlist tickers that didn't make the cut
     def top_with_watchlist(items):
@@ -397,9 +439,10 @@ def fetch_earnings(date_str: str) -> str:
 
     before_market = top_with_watchlist(before_market)
     after_market = top_with_watchlist(after_market)
+    unknown_time = top_with_watchlist(unknown_time)
 
     # Log watchlist hits
-    all_entries = before_market + after_market
+    all_entries = before_market + after_market + unknown_time
     watchlist_hits = [e for e in all_entries if e.startswith("*")]
     if watchlist_hits:
         logger.info(f"Watchlist hits: {', '.join(watchlist_hits)}")
@@ -409,7 +452,9 @@ def fetch_earnings(date_str: str) -> str:
         lines.append(f"• Before Market: {', '.join(before_market)}")
     if after_market:
         lines.append(f"• After Market: {', '.join(after_market)}")
-    if not before_market and not after_market:
+    if unknown_time:
+        lines.append(f"• Time Not Given: {', '.join(unknown_time)}")
+    if not all_entries:
         lines.append("• No major earnings scheduled")
 
     return "\n".join(lines)
@@ -627,17 +672,19 @@ def main(dry_run: bool = False, use_cache: bool = False) -> int:
 
     if not economic_data:
         logger.warning("Economic calendar failed - using fallback")
+        flag_run("Economic data could not be fetched")
         economic_data = "*Economic Data:*\n• Unable to fetch economic data"
 
-    # 2. Earnings (Nasdaq API - deterministic)
+    # 2. Earnings (Nasdaq + TradingView - deterministic)
     earnings_data = None
     try:
         earnings_data = fetch_earnings(tomorrow_api)
     except Exception as e:
-        logger.error(f"Failed to fetch earnings from Nasdaq: {e}")
+        logger.error(f"Failed to fetch earnings: {e}")
 
     if not earnings_data:
         logger.warning("Earnings fetch failed - using fallback")
+        flag_run("Earnings could not be fetched - Nasdaq and TradingView both failed")
         earnings_data = "*Earnings:*\n• Unable to fetch earnings data"
 
     # === COMBINE ===
